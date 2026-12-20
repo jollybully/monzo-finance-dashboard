@@ -109,14 +109,18 @@ def _merchant_matches_bill(bill_name: str, merchant: str | None) -> bool:
 
 
 def _amount_close(tx_amount: Decimal, bill_amount: Decimal) -> bool:
-    """Exact match, or within 1% for tiny card rounding (min 1p)."""
+    """Exact match, or a small rounding gap (1%, capped at 50p, min 1p).
+
+    The cap prevents a near-sized transfer from clearing a larger bill.
+    """
     paid = abs(tx_amount or Decimal("0"))
     expected = abs(bill_amount or Decimal("0"))
     if expected <= 0:
         return False
     if paid == expected:
         return True
-    tol = max(Decimal("0.01"), (expected * Decimal("0.01")).quantize(Decimal("0.01")))
+    pct = (expected * Decimal("0.01")).quantize(Decimal("0.01"))
+    tol = max(Decimal("0.01"), min(Decimal("0.50"), pct))
     return abs(paid - expected) <= tol
 
 
@@ -146,8 +150,17 @@ def _advance_bill_after_payment(bill: UpcomingBill, paid_on: date) -> bool:
 
 
 # Last-Friday payday vs 1st-of-month rent can be up to 7 days early.
-_EARLY_PAY_DAYS = 14
+_MONTHLY_EARLY_PAY_DAYS = 14
+# Keep this shorter than a week so a payment cannot match the next occurrence.
+_WEEKLY_EARLY_PAY_DAYS = 3
 _LATE_PAY_DAYS = 3
+_TX_LOOKBACK_DAYS = _MONTHLY_EARLY_PAY_DAYS
+
+
+def _match_lookback_days(bill: UpcomingBill) -> int:
+    if bill.frequency == "weekly":
+        return _WEEKLY_EARLY_PAY_DAYS
+    return _MONTHLY_EARLY_PAY_DAYS
 
 
 def reconcile_paid_bills(db: Session, today: date | None = None) -> int:
@@ -164,7 +177,7 @@ def reconcile_paid_bills(db: Session, today: date | None = None) -> int:
         db.query(UpcomingBill)
         .filter(
             UpcomingBill.active.is_(True),
-            UpcomingBill.next_due_date <= today + timedelta(days=_EARLY_PAY_DAYS),
+            UpcomingBill.next_due_date <= today + timedelta(days=_TX_LOOKBACK_DAYS),
         )
         .order_by(UpcomingBill.amount.desc(), UpcomingBill.id)
         .all()
@@ -172,7 +185,7 @@ def reconcile_paid_bills(db: Session, today: date | None = None) -> int:
     if not bills:
         return 0
 
-    window_start = today - timedelta(days=_EARLY_PAY_DAYS)
+    window_start = today - timedelta(days=_TX_LOOKBACK_DAYS)
     txs = (
         db.query(Transaction)
         .filter(
@@ -193,7 +206,7 @@ def reconcile_paid_bills(db: Session, today: date | None = None) -> int:
 
     for bill in bills:
         due = bill.next_due_date
-        match_start = due - timedelta(days=_EARLY_PAY_DAYS)
+        match_start = due - timedelta(days=_match_lookback_days(bill))
         match_end = due + timedelta(days=_LATE_PAY_DAYS)
         best: tuple[int, Transaction] | None = None  # score, tx
 
